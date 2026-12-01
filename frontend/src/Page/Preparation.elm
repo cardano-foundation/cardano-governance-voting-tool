@@ -404,7 +404,7 @@ per-provider error reporting.
 -}
 type ProviderKind
     = PreconfigKind String
-    | BlockfrostKind
+    | FilebaseKind
     | NmkrKind
     | CustomIpfsKind
 
@@ -430,7 +430,7 @@ type alias StorageConfigForm =
     , publishSet : PublishSet
     , nmkrUserId : String
     , nmkrApiToken : String
-    , blockfrostProjectId : String
+    , filebaseToken : String
     , ipfsServer : String
     , headers : List ( String, String )
     , error : Maybe String
@@ -443,7 +443,7 @@ initStorageConfigForm =
     , publishSet = []
     , nmkrUserId = ""
     , nmkrApiToken = ""
-    , blockfrostProjectId = ""
+    , filebaseToken = ""
     , ipfsServer = "https://ipfs-rpc.mycompany.org/api/v0"
     , headers = [ ( "Authorization", "Basic {token}" ) ]
     , error = Nothing
@@ -474,10 +474,10 @@ applyProviderToForm provider form =
         PreconfigIpfs { id } ->
             { form | publishSet = PreconfigKind id :: form.publishSet }
 
-        BlockfrostIpfs { projectId } ->
+        FilebaseIpfs { token } ->
             { form
-                | publishSet = BlockfrostKind :: form.publishSet
-                , blockfrostProjectId = projectId
+                | publishSet = FilebaseKind :: form.publishSet
+                , filebaseToken = token
             }
 
         NmkrIpfs { userId, apiToken } ->
@@ -502,7 +502,7 @@ on the variant itself; they are derived at view time from `ProviderKind`
 -}
 type IpfsProvider
     = PreconfigIpfs { id : String }
-    | BlockfrostIpfs { projectId : String }
+    | FilebaseIpfs { token : String }
     | NmkrIpfs { userId : String, apiToken : String }
     | CustomIpfsProvider { ipfsServer : String, headers : List ( String, String ) }
 
@@ -513,8 +513,8 @@ providerKind provider =
         PreconfigIpfs { id } ->
             PreconfigKind id
 
-        BlockfrostIpfs _ ->
-            BlockfrostKind
+        FilebaseIpfs _ ->
+            FilebaseKind
 
         NmkrIpfs _ ->
             NmkrKind
@@ -569,10 +569,10 @@ encodeIpfsProvider provider =
                 , ( "id", JE.string id )
                 ]
 
-        BlockfrostIpfs { projectId } ->
+        FilebaseIpfs { token } ->
             JE.object
-                [ ( "type", JE.string "BlockfrostIpfs" )
-                , ( "projectId", JE.string projectId )
+                [ ( "type", JE.string "FilebaseIpfs" )
+                , ( "token", JE.string token )
                 ]
 
         NmkrIpfs { userId, apiToken } ->
@@ -662,9 +662,9 @@ ipfsProviderDecoder ipfsPreconfig =
                                         JD.fail ("Unknown IPFS preconfig id: " ++ id)
                                 )
 
-                    "BlockfrostIpfs" ->
-                        JD.map (\projectId -> BlockfrostIpfs { projectId = projectId })
-                            (JD.field "projectId" JD.string)
+                    "FilebaseIpfs" ->
+                        JD.map (\token -> FilebaseIpfs { token = token })
+                            (JD.field "token" JD.string)
 
                     "NmkrIpfs" ->
                         JD.map2 (\userId apiToken -> NmkrIpfs { userId = userId, apiToken = apiToken })
@@ -683,7 +683,6 @@ ipfsProviderDecoder ipfsPreconfig =
 
 type alias StorageForm =
     { publishedRationaleUri : String
-    , filecoinDesired : Bool
     , error : Maybe String
     }
 
@@ -691,7 +690,6 @@ type alias StorageForm =
 initStorageForm : StorageForm
 initStorageForm =
     { publishedRationaleUri = ""
-    , filecoinDesired = True
     , error = Nothing
     }
 
@@ -823,7 +821,7 @@ type Msg
       -- Storage Config Step
     | StorageModeSelected StorageMode
     | IpfsProviderToggled ProviderKind
-    | BlockfrostProjectIdChange String
+    | FilebaseTokenChange String
     | NmkrUserIdChange String
     | NmkrApiTokenChange String
     | IpfsServerChange String
@@ -867,7 +865,6 @@ type Msg
     | ChangeAuthorsButtonClicked
       -- Rationale Storage
     | PinJsonIpfsButtonClicked
-    | StorageFilecoinToggled Bool
     | GotIpfsAnswer ProviderKind (Result String IpfsAnswer)
     | PublishedRationaleUriChanged String
     | CheckRationaleUrlButtonClicked
@@ -884,14 +881,12 @@ type Msg
 {-| The set of pre-configured IPFS providers exposed by the server.
 
 Each entry is identified by a stable `id` (a slug from the backend config).
-Only public metadata (label, description, supportsFilecoin) is included;
-secrets such as API tokens stay on the backend and are looked up by id at
-upload time. `supportsFilecoin` is `True` when the backend admin opted this
-preconfig in to Filecoin pinning for rationale JSON.
+Only public metadata (label, description) is included; secrets such as API
+tokens stay on the backend and are looked up by id at upload time.
 
 -}
 type alias IpfsPreconfig =
-    List { id : String, label : String, description : String, supportsFilecoin : Bool }
+    List { id : String, label : String, description : String }
 
 
 {-| Configuration required by the update function.
@@ -1224,8 +1219,8 @@ innerUpdate ctx msg model =
             , Nothing
             )
 
-        BlockfrostProjectIdChange projectId ->
-            ( updateStorageConfigForm (\form -> { form | blockfrostProjectId = projectId }) model
+        FilebaseTokenChange token ->
+            ( updateStorageConfigForm (\form -> { form | filebaseToken = token }) model
             , Cmd.none
             , Nothing
             )
@@ -1597,17 +1592,6 @@ innerUpdate ctx msg model =
             case ( model.storageConfigStep, model.permanentStorageStep ) of
                 ( Done _ _, Preparing form ) ->
                     sendPinRequest ctx form model
-
-                _ ->
-                    ( model, Cmd.none, Nothing )
-
-        StorageFilecoinToggled filecoinDesired ->
-            case model.permanentStorageStep of
-                Preparing form ->
-                    ( { model | permanentStorageStep = Preparing { form | filecoinDesired = filecoinDesired } }
-                    , Cmd.none
-                    , Nothing
-                    )
 
                 _ ->
                     ( model, Cmd.none, Nothing )
@@ -2460,13 +2444,13 @@ buildIpfsProviders form =
                 PreconfigKind id ->
                     Ok (PreconfigIpfs { id = id })
 
-                BlockfrostKind ->
-                    case String.trim form.blockfrostProjectId of
+                FilebaseKind ->
+                    case String.trim form.filebaseToken of
                         "" ->
-                            Err "Missing blockfrost project id"
+                            Err "Missing Filebase IPFS RPC token"
 
-                        projectId ->
-                            Ok (BlockfrostIpfs { projectId = projectId })
+                        token ->
+                            Ok (FilebaseIpfs { token = token })
 
                 NmkrKind ->
                     case String.trim form.nmkrUserId of
@@ -2737,8 +2721,8 @@ rationaleFromForm form =
     }
 
 
-pinPdfFile : IpfsPreconfig -> JD.Value -> Model -> ( Model, Cmd Msg )
-pinPdfFile ipfsPreconfig fileAsValue (Model model) =
+pinPdfFile : JD.Value -> Model -> ( Model, Cmd Msg )
+pinPdfFile fileAsValue (Model model) =
     case ( JD.decodeValue File.decoder fileAsValue, model.storageConfigStep, model.rationaleCreationStep ) of
         ( Err error, _, Validating form _ ) ->
             ( Model { model | rationaleCreationStep = Preparing { form | error = Just <| JD.errorToString error } }
@@ -2752,8 +2736,7 @@ pinPdfFile ipfsPreconfig fileAsValue (Model model) =
                         Validating form
                             { validating | uploads = initUploadProgress (List.map providerKind providers) }
                 }
-              -- The auto-generated PDF never goes to Filecoin; only the JSON rationale does.
-            , Cmd.batch (List.map (uploadFileCmd ipfsPreconfig { filecoinIsDesired = False } file) providers)
+            , Cmd.batch (List.map (uploadFileCmd file) providers)
             )
 
         -- Ignore if we aren't validating the rationale storage step
@@ -2762,36 +2745,21 @@ pinPdfFile ipfsPreconfig fileAsValue (Model model) =
 
 
 {-| Upload a file to one of the configured IPFS providers.
-
-`filecoinIsDesired` reflects the user's choice for this upload (the auto-generated
-PDF always passes False; the rationale JSON passes the upload-card checkbox value).
-It's combined with each provider's Filecoin capability (Blockfrost is always
-capable; a preconfig provider depends on its `supportsFilecoin` flag from
-`IpfsPreconfig`) so Filecoin pinning happens only when the provider supports it
-AND the user asked for it.
-
 -}
-uploadFileCmd : IpfsPreconfig -> { filecoinIsDesired : Bool } -> File -> IpfsProvider -> Cmd Msg
-uploadFileCmd ipfsPreconfig { filecoinIsDesired } file provider =
+uploadFileCmd : File -> IpfsProvider -> Cmd Msg
+uploadFileCmd file provider =
     case provider of
         PreconfigIpfs { id } ->
-            let
-                preconfigSupportsFilecoin =
-                    lookupPreconfig ipfsPreconfig id
-                        |> Maybe.map .supportsFilecoin
-                        |> Maybe.withDefault False
-            in
             Api.defaultApiProvider.ipfsAddFile
-                { id = id
-                , filecoin = filecoinIsDesired && preconfigSupportsFilecoin
-                , file = file
-                }
+                { id = id, file = file }
                 (GotIpfsAnswer (PreconfigKind id))
 
-        BlockfrostIpfs { projectId } ->
-            Api.defaultApiProvider.ipfsAddFileBlockfrost
-                { projectId = projectId, filecoin = filecoinIsDesired, file = file }
-                (GotIpfsAnswer BlockfrostKind)
+        FilebaseIpfs { token } ->
+            -- Filebase exposes a Kubo-compatible RPC, so it goes through the custom
+            -- provider path. Keep the default cid-version (0) so CIDs match NMKR's.
+            Api.defaultApiProvider.ipfsAddFileCustom
+                { rpc = filebaseRpcUrl, headers = [ ( "Authorization", "Bearer " ++ token ) ], file = file }
+                (GotIpfsAnswer FilebaseKind)
 
         NmkrIpfs { userId, apiToken } ->
             Api.defaultApiProvider.ipfsAddFileNmkr
@@ -2804,31 +2772,9 @@ uploadFileCmd ipfsPreconfig { filecoinIsDesired } file provider =
                 (GotIpfsAnswer CustomIpfsKind)
 
 
-{-| Whether at least one of the configured providers can pin the rationale JSON
-to Filecoin (Blockfrost, which is always capable, or a backend preconfig that
-opted in). When this is `False`, there is no Filecoin choice to offer the user.
--}
-providersAllowFilecoin : IpfsPreconfig -> List IpfsProvider -> Bool
-providersAllowFilecoin ipfsPreconfig providers =
-    List.any (providerAllowsFilecoin ipfsPreconfig) providers
-
-
-providerAllowsFilecoin : IpfsPreconfig -> IpfsProvider -> Bool
-providerAllowsFilecoin ipfsPreconfig provider =
-    case provider of
-        PreconfigIpfs { id } ->
-            lookupPreconfig ipfsPreconfig id
-                |> Maybe.map .supportsFilecoin
-                |> Maybe.withDefault False
-
-        BlockfrostIpfs _ ->
-            True
-
-        NmkrIpfs _ ->
-            False
-
-        CustomIpfsProvider _ ->
-            False
+filebaseRpcUrl : String
+filebaseRpcUrl =
+    "https://rpc.filebase.io/api/v0"
 
 
 editRationale : Step RationaleForm RationaleValidating Rationale -> Step RationaleForm RationaleValidating Rationale
@@ -3206,8 +3152,8 @@ sendPinRequest ctx form model =
             )
 
 
-pinRationaleFile : IpfsPreconfig -> JD.Value -> Model -> ( Model, Cmd Msg )
-pinRationaleFile ipfsPreconfig fileAsValue (Model model) =
+pinRationaleFile : JD.Value -> Model -> ( Model, Cmd Msg )
+pinRationaleFile fileAsValue (Model model) =
     case ( JD.decodeValue File.decoder fileAsValue, model.storageConfigStep, model.permanentStorageStep ) of
         ( Err error, _, Validating form _ ) ->
             ( Model { model | permanentStorageStep = Preparing { form | error = Just <| JD.errorToString error } }
@@ -3220,9 +3166,7 @@ pinRationaleFile ipfsPreconfig fileAsValue (Model model) =
                     | permanentStorageStep =
                         Validating form (initUploadProgress (List.map providerKind providers))
                 }
-              -- Rationale JSON: opt into Filecoin where the provider allows it,
-              -- unless the user opted out via the upload card checkbox.
-            , Cmd.batch (List.map (uploadFileCmd ipfsPreconfig { filecoinIsDesired = form.filecoinDesired } file) providers)
+            , Cmd.batch (List.map (uploadFileCmd file) providers)
             )
 
         -- Ignore if we aren't validating the rationale storage step
@@ -4635,13 +4579,13 @@ viewIpfsProviderSelection ctx form =
                 , sub = "Pick one or more. We upload to each. The step passes if any succeed."
                 }
                 [ Helper.viewGrid 240 <|
-                    List.map checkbox (preconfigKinds ++ [ BlockfrostKind, NmkrKind, CustomIpfsKind ])
+                    List.map checkbox (preconfigKinds ++ [ FilebaseKind, NmkrKind, CustomIpfsKind ])
                 ]
 
         providerConfig kind =
             case kind of
-                BlockfrostKind ->
-                    Just <| viewBlockfrostForm form
+                FilebaseKind ->
+                    Just <| viewFilebaseForm form
 
                 NmkrKind ->
                     Just <| viewNmkrForm form
@@ -4666,7 +4610,7 @@ ipfsProviderOrder kind =
         PreconfigKind id ->
             ( -1, id )
 
-        BlockfrostKind ->
+        FilebaseKind ->
             ( 0, "" )
 
         NmkrKind ->
@@ -4676,13 +4620,13 @@ ipfsProviderOrder kind =
             ( 2, "" )
 
 
-viewBlockfrostForm : StorageConfigForm -> Html Msg
-viewBlockfrostForm form =
+viewFilebaseForm : StorageConfigForm -> Html Msg
+viewFilebaseForm form =
     Helper.storageProviderForm
         [ Helper.textInputField
-            { label = "Blockfrost project ID"
-            , value = form.blockfrostProjectId
-            , onInputMsg = BlockfrostProjectIdChange
+            { label = "Filebase IPFS RPC token"
+            , value = form.filebaseToken
+            , onInputMsg = FilebaseTokenChange
             }
         ]
 
@@ -4810,15 +4754,15 @@ viewIpfsProviderInfo ipfsPreconfig provider =
         PreconfigIpfs _ ->
             defaultStorageConfigInfo label description
 
-        BlockfrostIpfs { projectId } ->
+        FilebaseIpfs { token } ->
             Helper.storageProviderCard
                 [ Helper.storageProviderHeader label description
-                , Helper.storageConfigItem "Project ID"
+                , Helper.storageConfigItem "RPC Token"
                     (Html.p
                         [ HA.style "font-family" "monospace"
                         , HA.style "word-break" "break-all"
                         ]
-                        [ text (String.left 10 projectId ++ "..." ++ String.right 6 projectId) ]
+                        [ text (String.left 4 token ++ "…" ++ String.right 4 token) ]
                     )
                 ]
 
@@ -4868,8 +4812,8 @@ providerKindLabel ipfsPreconfig kind =
                 Nothing ->
                     "IPFS, Pre-configured (" ++ id ++ ")"
 
-        BlockfrostKind ->
-            "IPFS, Own Blockfrost"
+        FilebaseKind ->
+            "IPFS, Own Filebase"
 
         NmkrKind ->
             "IPFS, Own NMKR"
@@ -4889,8 +4833,8 @@ providerKindDescription ipfsPreconfig kind =
                 Nothing ->
                     "Pre-configured IPFS server (unavailable)."
 
-        BlockfrostKind ->
-            "Using your own Blockfrost account to upload your vote rationale to IPFS."
+        FilebaseKind ->
+            "Using your own Filebase account to upload your vote rationale to IPFS. To get a token, create an IPFS bucket in the Filebase console, then go to Access Keys and generate an IPFS RPC API token for that bucket."
 
         NmkrKind ->
             "Using your own NMKR account to upload your vote rationale to IPFS."
@@ -4899,7 +4843,7 @@ providerKindDescription ipfsPreconfig kind =
             "Using a custom IPFS server configuration to store your files. The RPC should provide the /add?pin=true endpoint with answers equivalent to those described in the official kubo IPFS RPC docs: https://docs.ipfs.tech/reference/kubo/rpc/#api-v0-add"
 
 
-lookupPreconfig : IpfsPreconfig -> String -> Maybe { id : String, label : String, description : String, supportsFilecoin : Bool }
+lookupPreconfig : IpfsPreconfig -> String -> Maybe { id : String, label : String, description : String }
 lookupPreconfig ipfsPreconfig id =
     List.Extra.find (\p -> p.id == id) ipfsPreconfig
 
@@ -5502,16 +5446,8 @@ viewPermanentStorageStep ctx pickProposalStep rationaleSignatureStep storageConf
                             [ Helper.viewButton "Check Rationale URI" CheckRationaleUrlButtonClicked ]
                         ]
 
-                ( Done _ (StorageIpfs providers), Done _ _, Preparing form ) ->
-                    let
-                        filecoinCheckbox =
-                            if providersAllowFilecoin ctx.ipfsPreconfig providers then
-                                Just { isChecked = form.filecoinDesired, onToggle = StorageFilecoinToggled }
-
-                            else
-                                Nothing
-                    in
-                    Helper.storageUploadCard filecoinCheckbox PinJsonIpfsButtonClicked (viewError form.error)
+                ( Done _ (StorageIpfs _), Done _ _, Preparing form ) ->
+                    Helper.storageUploadCard PinJsonIpfsButtonClicked (viewError form.error)
 
                 ( Done _ _, _, Validating _ _ ) ->
                     Helper.uploadingSpinner "Checking rationale storage..."

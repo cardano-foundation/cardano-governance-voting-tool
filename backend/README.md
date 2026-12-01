@@ -6,7 +6,7 @@ First create and modify the `.env` file containing the IPFS node access config.
 You can start by copying the `.env.example`, which documents every variable.
 IPFS providers are configured through `IPFS_PRECONFIGS_JSON`, a JSON array of
 pre-configured providers offered to users; each entry's `format` can be
-`basic` (RPC + basic auth), `nmkr`, or `blockfrost`.
+`basic` (RPC + basic auth) or `nmkr`.
 
 > Remark: This is required for direct usage of this server endpoints.
 > However, if you use the frontend web app to communicate with this server,
@@ -16,10 +16,9 @@ pre-configured providers offered to users; each entry's `format` can be
 ```env
 # IPFS preconfigs: a JSON array of pre-configured IPFS providers the frontend
 # will offer to users. Each entry needs id, label, description, and format
-# ("basic" | "nmkr" | "blockfrost"); per-format fields:
-#   basic      : rpcUrl, userId, password
-#   nmkr       : rpcUrl, userId, bearerToken
-#   blockfrost : projectId (rpcUrl optional; filecoin optional)
+# ("basic" | "nmkr"); per-format fields:
+#   basic : rpcUrl, userId, password
+#   nmkr  : rpcUrl, userId, bearerToken
 # Only id/label/description reach the frontend; secrets stay server-side.
 # See .env.example for a multi-provider example.
 IPFS_PRECONFIGS_JSON="[
