@@ -260,7 +260,7 @@ _og_title_cache: dict[str, tuple[float, str | None]] = {}
 
 # Bech32 CIP-129 governance action id (e.g. "gov_action1..."). Validating the
 # shape before hitting Koios blocks junk query params from unbounded fetches.
-_PROPOSAL_ID_RE = re.compile(r"^gov_action1[02-9ac-hj-np-z]{50,70}$")
+_PROPOSAL_ID_RE = re.compile(r"gov_action1[02-9ac-hj-np-z]{50,70}")
 
 
 def _og_cache_get(proposal_id: str) -> tuple[bool, str | None]:
@@ -286,7 +286,7 @@ async def fetch_proposal_title(proposal_id: str, network_id: str | None) -> str 
     The Koios network is chosen from the request's `networkId` param, since a
     proposal id only exists on its own network.
     """
-    if not _PROPOSAL_ID_RE.match(proposal_id):
+    if not _PROPOSAL_ID_RE.fullmatch(proposal_id):
         return None
 
     api_url = _koios_api_url(network_id)
@@ -444,6 +444,9 @@ async def og_proposal_card(proposal_id: str, request: Request):
     """Serve the per-proposal social card, rendering+caching it on first hit."""
     network_id = request.query_params.get("networkId")
     fallback_url = f"{_request_base_url(request)}{OG_IMAGE_PATH}"
+    # proposal_id ends up in a file name below: only accept the bech32 shape.
+    if not _PROPOSAL_ID_RE.fullmatch(proposal_id):
+        return RedirectResponse(fallback_url, status_code=302)
     title = (
         await fetch_proposal_title(proposal_id, network_id)
         if _OG_CARD_AVAILABLE
