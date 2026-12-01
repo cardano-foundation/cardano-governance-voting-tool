@@ -21,7 +21,6 @@ import Json.Decode as JD exposing (Decoder)
 import Json.Encode as JE
 import List.Extra
 import Natural exposing (Natural)
-import Platform exposing (Task)
 import ProposalMetadata exposing (ProposalMetadata)
 import RemoteData exposing (RemoteData)
 import ScriptInfo exposing (ScriptInfo)
@@ -55,8 +54,7 @@ type alias ApiProvider msg =
     , getVotes : NetworkId -> Gov.Id -> (Result Http.Error (List OnchainVote) -> msg) -> Cmd msg
     , ipfsAddFileCustom : { rpc : String, headers : List ( String, String ), file : File } -> (Result String IpfsAnswer -> msg) -> Cmd msg
     , ipfsAddFileNmkr : { userId : String, apiToken : String, file : File } -> (Result String IpfsAnswer -> msg) -> Cmd msg
-    , ipfsAddFileBlockfrost : { projectId : String, filecoin : Bool, file : File } -> (Result String IpfsAnswer -> msg) -> Cmd msg
-    , ipfsAddFile : { id : String, filecoin : Bool, file : File } -> (Result String IpfsAnswer -> msg) -> Cmd msg
+    , ipfsAddFile : { id : String, file : File } -> (Result String IpfsAnswer -> msg) -> Cmd msg
     , convertToPdf : String -> (Result Http.Error ElmBytes.Bytes -> msg) -> Cmd msg
     , getFromIpfsGateway : (Result Http.Error String -> msg) -> String -> String -> Cmd msg
     , verifyCip100Metadata : String -> (Result Http.Error Cip100VerificationResponse -> msg) -> Cmd msg
@@ -445,29 +443,29 @@ responseToIpfsAnswer response =
 ipfsAnswerDecoder : JD.Decoder IpfsAnswer
 ipfsAnswerDecoder =
     JD.oneOf
-        -- Blockfrost error: { "error", "message", "status_code" }
-        [ JD.map3
-            (\_ msg _ ->
+        -- Kubo RPC error (e.g. Filebase): { "Message", "Code", "Type": "error" }
+        [ JD.map2
+            (\msg _ ->
                 IpfsError <|
-                    if String.contains "Network token mismatch" msg then
-                        "Your Blockfrost project ID is for a different service. "
-                            ++ "IPFS uploads need a project ID created for the IPFS service "
-                            ++ "(not Mainnet, Preprod, or Preview). "
-                            ++ "Create one in your Blockfrost dashboard, then update it in the rationale storage config."
-
-                    else if String.contains "Invalid project token" msg then
-                        "Your Blockfrost project ID is not valid. "
-                            ++ "Double-check the value in the settings. It should start with \"ipfs\"."
-
-                    else if String.contains "Missing project token" msg then
-                        "No Blockfrost project ID was sent. Please add it in the rationale storage config."
+                    if String.contains "api key does not exist" msg then
+                        "Your IPFS RPC token is not valid. "
+                            ++ "Double-check it in the rationale storage config. "
+                            ++ "For Filebase, it is the IPFS RPC API token of an IPFS bucket, found in console.filebase.com/keys."
 
                     else
                         "The IPFS pin request was rejected: " ++ msg
             )
-            (JD.field "error" JD.string)
-            (JD.field "message" JD.string)
-            (JD.field "status_code" JD.int)
+            (JD.field "Message" JD.string)
+            (JD.field "Type" JD.string
+                |> JD.andThen
+                    (\t ->
+                        if t == "error" then
+                            JD.succeed ()
+
+                        else
+                            JD.fail "not a Kubo error"
+                    )
+            )
 
         -- NMKR RFC 9110 problem-details: { "errors": { "authorization": [...] }, ... }
         , JD.at [ "errors", "authorization" ] (JD.list JD.string)
@@ -493,13 +491,7 @@ ipfsAnswerDecoder =
         , JD.map (\json -> IpfsError <| JE.encode 2 json)
             (JD.field "detail" JD.value)
 
-        -- Blockfrost format
-        , JD.map3 (\name hash size -> IpfsAddSuccessful <| IpfsFile name hash size)
-            (JD.field "name" JD.string)
-            (JD.field "ipfs_hash" JD.string)
-            (JD.field "size" JD.string)
-
-        -- CF format
+        -- Kubo RPC format (CF, Filebase, ...)
         , JD.map3 (\name hash size -> IpfsAddSuccessful <| IpfsFile name hash size)
             (JD.field "Name" JD.string)
             (JD.field "Hash" JD.string)
@@ -803,86 +795,14 @@ defaultApiProvider =
                     )
                 |> Task.attempt toMsg
 
-    -- Make an add+pin request to Blockfrost IPFS servers
-    , ipfsAddFileBlockfrost =
-        let
-            addRequest : String -> File -> Task String IpfsAnswer
-            addRequest projectId file =
-                Http.task
-                    { method = "POST"
-                    , headers = [ Http.header "project_id" projectId ]
-                    , url = "https://ipfs.blockfrost.io/api/v0/ipfs/add"
-                    , body = Http.multipartBody [ Http.filePart "file" file ]
-                    , resolver = Http.stringResolver <| responseToIpfsAnswer
-                    , timeout = Nothing
-                    }
-
-            pinRequest : String -> Bool -> IpfsAnswer -> Task String IpfsAnswer
-            pinRequest projectId filecoin ipfsAnswer =
-                case ipfsAnswer of
-                    IpfsError _ ->
-                        Task.succeed ipfsAnswer
-
-                    IpfsAddSuccessful { cid } ->
-                        Http.task
-                            { method = "POST"
-                            , headers = [ Http.header "project_id" projectId ]
-                            , url =
-                                "https://ipfs.blockfrost.io/api/v0/ipfs/pin/add/"
-                                    ++ cid
-                                    ++ (if filecoin then
-                                            "?filecoin=true"
-
-                                        else
-                                            ""
-                                       )
-                            , body = Http.emptyBody
-                            , resolver =
-                                Http.stringResolver
-                                    (\pinResponse ->
-                                        case pinResponse of
-                                            Http.GoodStatus_ _ _ ->
-                                                -- Return the original /add answer
-                                                Ok ipfsAnswer
-
-                                            Http.BadStatus_ meta _ ->
-                                                Err <| "Pinning failed (" ++ String.fromInt meta.statusCode ++ "): " ++ meta.statusText
-
-                                            Http.NetworkError_ ->
-                                                Err "Network error during IPFS pinning."
-
-                                            Http.Timeout_ ->
-                                                Err "The pin request timed out."
-
-                                            Http.BadUrl_ str ->
-                                                Err <| "Incorrect URL for pinning: " ++ str
-                                    )
-                            , timeout = Nothing
-                            }
-        in
-        \{ projectId, filecoin, file } toMsg ->
-            addRequest projectId file
-                |> Task.andThen (pinRequest projectId filecoin)
-                |> Task.attempt toMsg
-
     -- Make a request to the pre-configured IPFS RPC via the server.
     -- `id` selects which pre-configured provider on the backend to use.
-    -- `filecoin` asks the server to also pin to Filecoin; only honored when
-    -- the preconfig is Blockfrost and was admin-opted-in to Filecoin.
     , ipfsAddFile =
-        \{ id, filecoin, file } toMsg ->
+        \{ id, file } toMsg ->
             Http.request
                 { method = "POST"
                 , headers = []
-                , url =
-                    "/ipfs-pin/file?preconfig_id="
-                        ++ Url.percentEncode id
-                        ++ (if filecoin then
-                                "&filecoin=true"
-
-                            else
-                                ""
-                           )
+                , url = "/ipfs-pin/file?preconfig_id=" ++ Url.percentEncode id
                 , body = Http.multipartBody [ Http.filePart "file" file ]
                 , expect = Http.expectStringResponse toMsg responseToIpfsAnswer
                 , timeout = Nothing
@@ -959,10 +879,9 @@ while still providing fast fallback when a gateway is unresponsive.
 ipfsGateways : List String
 ipfsGateways =
     [ "https://ipfs.io/ipfs/"
-    , "https://ipfs.blockfrost.dev/ipfs/"
+    , "https://ipfs.filebase.io/ipfs/"
     , "https://dweb.link/ipfs/"
     , "https://c-ipfs-gw.nmkr.io/ipfs/"
-    , "https://cloudflare-ipfs.com/ipfs/"
     , "https://gateway.pinata.cloud/ipfs/"
     ]
 

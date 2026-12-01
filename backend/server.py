@@ -40,17 +40,13 @@ if not os.getenv("NETWORK_ID"):
     logger.warning("NETWORK_ID not set, using default value of 0 (Preview)")
 
 
-BLOCKFROST_DEFAULT_RPC_URL = "https://ipfs.blockfrost.io/api/v0"
-
-
 # Build the list of pre-configured IPFS providers.
 #
 # IPFS_PRECONFIGS_JSON contains a JSON list of objects.
-# Common fields: id, label, description, format ("basic" | "nmkr" | "blockfrost").
+# Common fields: id, label, description, format ("basic" | "nmkr").
 # Per-format additional fields:
-#   basic      : rpcUrl, userId, password
-#   nmkr       : rpcUrl, userId, bearerToken
-#   blockfrost : projectId (rpcUrl optional; defaults to Blockfrost's public host)
+#   basic : rpcUrl, userId, password
+#   nmkr  : rpcUrl, userId, bearerToken
 class ConfigError(Exception):
     """Invalid server configuration (environment variables)."""
 
@@ -63,7 +59,13 @@ def _validate_preconfig(entry: dict, index: int) -> dict:
                 f"IPFS preconfig #{index}: missing or empty field '{key}'"
             )
     fmt = entry["format"].lower()
-    if fmt not in ("basic", "nmkr", "blockfrost"):
+    if fmt == "blockfrost":
+        raise ConfigError(
+            f"IPFS preconfig #{index} ('{entry['id']}'): Blockfrost IPFS shut down "
+            "on 2026-12-30, the 'blockfrost' format is no longer supported. "
+            "Remove this preset from IPFS_PRECONFIGS_JSON."
+        )
+    if fmt not in ("basic", "nmkr"):
         raise ConfigError(
             f"IPFS preconfig #{index} ('{entry['id']}'): unknown format '{fmt}'"
         )
@@ -82,13 +84,6 @@ def _validate_preconfig(entry: dict, index: int) -> dict:
     elif fmt == "nmkr":
         for key in ("rpcUrl", "userId", "bearerToken"):
             _require(key)
-    elif fmt == "blockfrost":
-        _require("projectId")
-        # rpcUrl is optional for blockfrost — fall back to the public endpoint.
-        if not entry.get("rpcUrl"):
-            entry["rpcUrl"] = BLOCKFROST_DEFAULT_RPC_URL
-        # filecoin is optional; admin opt-in for Filecoin pinning of rationale JSON.
-        entry["filecoin"] = bool(entry.get("filecoin", False))
     return entry
 
 
@@ -122,14 +117,11 @@ IPFS_PRECONFIGS_BY_ID: dict[str, dict] = {p["id"]: p for p in IPFS_PRECONFIGS}
 
 
 # Public view exposed to the frontend (never includes secrets).
-# `supportsFilecoin` is always included (default false) so the Elm flag
-# decoder can rely on the field being present.
 def _public_view(p: dict) -> dict:
     return {
         "id": p["id"],
         "label": p["label"],
         "description": p["description"],
-        "supportsFilecoin": bool(p.get("format") == "blockfrost" and p.get("filecoin")),
     }
 
 
@@ -567,17 +559,13 @@ def _pick_preconfig(preconfig_id: str | None) -> dict | None:
 
 def get_ipfs_config(
     preconfig_id: str | None = None,
-    filecoin_requested: bool = False,
-) -> tuple[str, dict[str, str], str, bool]:
-    """Resolve the IPFS endpoint + auth headers, format, and effective Filecoin flag.
+) -> tuple[str, dict[str, str], str]:
+    """Resolve the IPFS endpoint + auth headers and format.
 
     Only server-side preconfigs are supported: the named one (preconfig_id), or
     the first available one (back-compat). Custom IPFS providers are called
     directly from the browser and never go through this server, so a caller can
     never make the server send requests to an arbitrary host.
-
-    The effective Filecoin flag is `True` only when the caller asks for it AND
-    the resolved provider is a Blockfrost preconfig that opted in via `filecoin: true`.
     """
 
     entry = _pick_preconfig(preconfig_id)
@@ -605,19 +593,6 @@ def get_ipfs_config(
                 "Accept": "application/json",
             },
             fmt,
-            False,
-        )
-
-    if fmt == "blockfrost":
-        use_filecoin = bool(filecoin_requested and entry.get("filecoin"))
-        return (
-            server_url,
-            {
-                "project_id": entry["projectId"],
-                "Accept": "application/json",
-            },
-            fmt,
-            use_filecoin,
         )
 
     else:
@@ -633,7 +608,6 @@ def get_ipfs_config(
                 "Accept": "application/json",
             },
             fmt,
-            False,
         )
 
 
@@ -641,7 +615,6 @@ async def pin_to_ipfs_common(
     file_name: str,
     file_bytes: bytes,
     preconfig_id: str | None = None,
-    filecoin: bool = False,
 ):
     """Pin in-memory file content to the selected pre-configured IPFS provider.
 
@@ -649,9 +622,7 @@ async def pin_to_ipfs_common(
     forwarded to the provider as metadata.
     """
     try:
-        server_url, headers, ipfs_format, use_filecoin = get_ipfs_config(
-            preconfig_id, filecoin_requested=filecoin
-        )
+        server_url, headers, ipfs_format = get_ipfs_config(preconfig_id)
 
         # Different handling based on format
         if ipfs_format == "nmkr":
@@ -682,61 +653,6 @@ async def pin_to_ipfs_common(
                 content=response.content,
                 status_code=response.status_code,
                 media_type=response.headers.get("content-type"),
-            )
-
-        elif ipfs_format == "blockfrost":
-            # Blockfrost IPFS: /ipfs/add returns the CID but does not pin.
-            # We then call /ipfs/pin/add/{cid} to actually pin. The frontend's
-            # IpfsAnswer decoder reads `ipfs_hash` from the /add response, so
-            # we return that body whether or not the pin step succeeds — the
-            # status code reflects pin failure when applicable.
-            add_response = await app.async_client.post(  # type: ignore
-                url=f"{server_url}/ipfs/add",
-                headers=headers,
-                files={"file": (file_name, file_bytes)},
-            )
-
-            if add_response.status_code != 200:
-                return Response(
-                    content=add_response.content,
-                    status_code=add_response.status_code,
-                    media_type=add_response.headers.get("content-type"),
-                )
-
-            try:
-                cid = add_response.json()["ipfs_hash"]
-            except (KeyError, json.JSONDecodeError) as e:
-                logger.error(f"Blockfrost /add returned no ipfs_hash: {e}")
-                raise HTTPException(
-                    status_code=502,
-                    detail="Blockfrost IPFS add response missing ipfs_hash",
-                )
-
-            pin_url = f"{server_url}/ipfs/pin/add/{cid}"
-            if use_filecoin:
-                pin_url += "?filecoin=true"
-            pin_response = await app.async_client.post(  # type: ignore
-                url=pin_url,
-                headers=headers,
-            )
-
-            if pin_response.status_code != 200:
-                logger.warning(
-                    "Blockfrost pin/add failed for CID %s (status %s): %s",
-                    cid,
-                    pin_response.status_code,
-                    pin_response.text,
-                )
-                return Response(
-                    content=pin_response.content,
-                    status_code=pin_response.status_code,
-                    media_type=pin_response.headers.get("content-type"),
-                )
-
-            return Response(
-                content=add_response.content,
-                status_code=add_response.status_code,
-                media_type=add_response.headers.get("content-type"),
             )
 
         else:
@@ -793,14 +709,11 @@ def _safe_upload_name(raw_name: str | None) -> str:
 async def pin_file_to_ipfs(
     file: UploadFile,
     preconfig_id: str | None = None,
-    filecoin: bool = False,
 ):
     """Pin a file to IPFS and return the hash.
 
     `preconfig_id` selects which pre-configured IPFS provider to use (defaults
-    to the first one). `filecoin=true` additionally pins to Filecoin via
-    Blockfrost, but only when the resolved preconfig is Blockfrost and was
-    admin-opted-in.
+    to the first one).
     """
     logger.info("IPFS file pin attempt")
 
@@ -812,7 +725,6 @@ async def pin_file_to_ipfs(
         _safe_upload_name(file.filename),
         content,
         preconfig_id=preconfig_id,
-        filecoin=filecoin,
     )
 
 
