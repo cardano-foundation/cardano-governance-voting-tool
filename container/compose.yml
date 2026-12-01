@@ -5,6 +5,15 @@ services:
       dockerfile: container/Dockerfile
     ports:
       - "8000:8000"
+    # Defense in depth: the container filesystem is read-only, except /tmp
+    # (temp files for PDF generation and the Open Graph card cache).
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       - IPFS_PRECONFIGS_JSON=${IPFS_PRECONFIGS_JSON}
       - NETWORK_ID=${NETWORK_ID}

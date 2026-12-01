@@ -1,17 +1,19 @@
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
 import shutil
+import socket
 import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from brotli_asgi import BrotliMiddleware
@@ -358,11 +360,24 @@ except json.JSONDecodeError as e:
 # Define an async HTTP client (using httpx) and attach it to the FastAPI app
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(TIMEOUT_SECONDS),
-        limits=httpx.Limits(max_connections=MAX_CONCURRENT_REQUESTS),
-    ) as client:
+    async with (
+        httpx.AsyncClient(
+            timeout=httpx.Timeout(TIMEOUT_SECONDS),
+            limits=httpx.Limits(max_connections=MAX_CONCURRENT_REQUESTS),
+        ) as client,
+        # Separate client for /proxy/json. It connects to pinned IP addresses,
+        # so connections must never be reused: a pooled TLS connection to an IP
+        # could otherwise serve another host name sharing that IP (e.g. a CDN)
+        # without verifying the certificate for that name.
+        httpx.AsyncClient(
+            timeout=httpx.Timeout(TIMEOUT_SECONDS),
+            limits=httpx.Limits(
+                max_connections=MAX_CONCURRENT_REQUESTS, max_keepalive_connections=0
+            ),
+        ) as proxy_client,
+    ):
         app.async_client = client  # type: ignore
+        app.proxy_client = proxy_client  # type: ignore
         yield
 
 
@@ -532,18 +547,6 @@ async def create_pretty_pdf(data: Annotated[dict, Body()]):
         raise HTTPException(status_code=500, detail="An unexpected error occurred")
 
 
-class IPFSPinRequest(BaseModel):
-    ipfsServer: str | None = None
-    headers: list[tuple[str, str]] | None = None
-    preconfigId: str | None = None
-    filecoin: bool = False
-
-
-class IPFSPinJSONRequest(IPFSPinRequest):
-    fileName: str
-    jsonContent: str
-
-
 def _pick_preconfig(preconfig_id: str | None) -> dict | None:
     if not IPFS_PRECONFIGS:
         return None
@@ -561,25 +564,18 @@ def _pick_preconfig(preconfig_id: str | None) -> dict | None:
 
 def get_ipfs_config(
     preconfig_id: str | None = None,
-    ipfs_server: str | None = None,
-    custom_headers: list[tuple[str, str]] | None = None,
     filecoin_requested: bool = False,
 ) -> tuple[str, dict[str, str], str, bool]:
     """Resolve the IPFS endpoint + auth headers, format, and effective Filecoin flag.
 
-    Precedence:
-      1. Explicit ipfs_server + custom_headers from the request (custom provider).
-      2. The named preconfig (preconfig_id).
-      3. The first available preconfig (back-compat).
+    Only server-side preconfigs are supported: the named one (preconfig_id), or
+    the first available one (back-compat). Custom IPFS providers are called
+    directly from the browser and never go through this server, so a caller can
+    never make the server send requests to an arbitrary host.
 
     The effective Filecoin flag is `True` only when the caller asks for it AND
     the resolved provider is a Blockfrost preconfig that opted in via `filecoin: true`.
     """
-
-    # Explicit custom provider from the request: pass through as-is, format
-    # is assumed to be "basic" (kubo-style /add) for custom RPCs.
-    if ipfs_server and custom_headers:
-        return ipfs_server, dict(custom_headers), "basic", False
 
     entry = _pick_preconfig(preconfig_id)
     if entry is None:
@@ -639,30 +635,29 @@ def get_ipfs_config(
 
 
 async def pin_to_ipfs_common(
-    temp_file_path: Path,
-    ipfs_server: str | None = None,
-    custom_headers: list[tuple[str, str]] | None = None,
+    file_name: str,
+    file_bytes: bytes,
     preconfig_id: str | None = None,
     filecoin: bool = False,
 ):
-    """Common IPFS pinning logic used by both endpoints."""
+    """Pin in-memory file content to the selected pre-configured IPFS provider.
+
+    The content is never written to disk: the client-supplied file name is only
+    forwarded to the provider as metadata.
+    """
     try:
         server_url, headers, ipfs_format, use_filecoin = get_ipfs_config(
-            preconfig_id, ipfs_server, custom_headers, filecoin_requested=filecoin
+            preconfig_id, filecoin_requested=filecoin
         )
 
         # Different handling based on format
         if ipfs_format == "nmkr":
             # For Nmkr format, we need to convert file to base64 and include metadata
-            file_name = temp_file_path.name
-
             # Determine MIME type
             mime_type, _ = mimetypes.guess_type(file_name)
             if not mime_type:
                 mime_type = "application/octet-stream"
 
-            # Read file and convert to base64
-            file_bytes = await asyncio.to_thread(temp_file_path.read_bytes)
             file_base64 = base64.b64encode(file_bytes).decode("utf-8")
 
             # Create JSON payload
@@ -692,11 +687,10 @@ async def pin_to_ipfs_common(
             # IpfsAnswer decoder reads `ipfs_hash` from the /add response, so
             # we return that body whether or not the pin step succeeds — the
             # status code reflects pin failure when applicable.
-            file_bytes = await asyncio.to_thread(temp_file_path.read_bytes)
             add_response = await app.async_client.post(  # type: ignore
                 url=f"{server_url}/ipfs/add",
                 headers=headers,
-                files={"file": (temp_file_path.name, file_bytes)},
+                files={"file": (file_name, file_bytes)},
             )
 
             if add_response.status_code != 200:
@@ -744,11 +738,10 @@ async def pin_to_ipfs_common(
 
         else:
             # Basic format - uses /add endpoint with file upload
-            file_bytes = await asyncio.to_thread(temp_file_path.read_bytes)
             add_response = await app.async_client.post(  # type: ignore
                 url=f"{server_url}/add?pin=true",  # Add pin=true parameter
                 headers=headers,
-                files={"file": (temp_file_path.name, file_bytes)},
+                files={"file": (file_name, file_bytes)},
             )
 
             # Check if the add request was successful
@@ -776,62 +769,54 @@ async def pin_to_ipfs_common(
         raise HTTPException(status_code=500, detail="An unexpected error occurred")
 
 
+# Max size of a file uploaded for IPFS pinning. Governance metadata (CIP-100
+# rationales, etc.) is a few KB, so this is generous while still bounding memory.
+IPFS_MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _safe_upload_name(raw_name: str | None) -> str:
+    """Reduce a client-supplied file name to a harmless display name.
+
+    Strips any directory components (both `/` and `\\` separators), so it can
+    never be interpreted as a path, and falls back to a default when empty.
+    """
+    name = (raw_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if name in ("", ".", ".."):
+        return "file"
+    return name[:255]
+
+
 @app.post("/ipfs-pin/file")
 async def pin_file_to_ipfs(
     file: UploadFile,
-    ipfs_server: str | None = None,
     preconfig_id: str | None = None,
     filecoin: bool = False,
 ):
     """Pin a file to IPFS and return the hash.
 
-    When `ipfs_server` is not provided, `preconfig_id` selects which
-    pre-configured IPFS provider to use (defaults to the first one).
-    `filecoin=true` additionally pins to Filecoin via Blockfrost, but only
-    when the resolved preconfig is Blockfrost and was admin-opted-in.
+    `preconfig_id` selects which pre-configured IPFS provider to use (defaults
+    to the first one). `filecoin=true` additionally pins to Filecoin via
+    Blockfrost, but only when the resolved preconfig is Blockfrost and was
+    admin-opted-in.
     """
     logger.info("IPFS file pin attempt")
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_file_path = Path(temp_dir) / file.filename  # type: ignore
-        content = await file.read()
+    content = await file.read(IPFS_MAX_FILE_BYTES + 1)
+    if len(content) > IPFS_MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="File too large")
 
-        await asyncio.to_thread(temp_file_path.write_bytes, content)
-
-        return await pin_to_ipfs_common(
-            temp_file_path,
-            ipfs_server=ipfs_server,
-            custom_headers=None,
-            preconfig_id=preconfig_id,
-            filecoin=filecoin,
-        )
-
-
-@app.post("/ipfs-pin/json")
-async def pin_json_to_ipfs(request: IPFSPinJSONRequest):
-    """Pin JSON content to IPFS and return the hash."""
-    logger.info("IPFS JSON pin attempt")
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_file_path = Path(temp_dir) / request.fileName
-
-        await asyncio.to_thread(
-            temp_file_path.write_text, request.jsonContent, encoding="utf-8"
-        )
-
-        return await pin_to_ipfs_common(
-            temp_file_path,
-            ipfs_server=request.ipfsServer,
-            custom_headers=request.headers,
-            preconfig_id=request.preconfigId,
-            filecoin=request.filecoin,
-        )
+    return await pin_to_ipfs_common(
+        _safe_upload_name(file.filename),
+        content,
+        preconfig_id=preconfig_id,
+        filecoin=filecoin,
+    )
 
 
 class KoiosRequest(BaseModel):
     networkId: str  # "Mainnet" selects mainnet; anything else uses Preview.
     path: str  # Koios path (with query string), e.g. "/ogmios" or "/vote_list?...".
-    method: str = "GET"
+    method: Literal["GET", "POST"] = "GET"
     body: dict | None = None
 
 
@@ -995,40 +980,138 @@ async def koios_request(request: KoiosRequest):
         raise HTTPException(status_code=500, detail="An unexpected error occurred")
 
 
+# ---------------------------------------------------------------------------
+# Generic HTTP proxy
+#
+# The frontend uses /proxy/json as a CORS workaround: to fetch off-chain
+# metadata from arbitrary anchor URLs, to call the CIP-100 verification API,
+# and to upload to NMKR for user-configured NMKR IPFS providers.
+#
+# Since anyone can call it, it is locked down to avoid being an open relay into
+# the server's network (SSRF):
+#   * only http(s) URLs, and only to hosts resolving to public IP addresses;
+#     the connection is pinned to the validated IP so DNS cannot be swapped
+#     between the check and the request (DNS rebinding);
+#   * redirects are followed by the server, re-validating every hop;
+#   * GET to any public host, POST only to an explicit allowlist (NMKR);
+#   * caller headers are dropped, except Authorization on allowlisted POSTs;
+#   * response size is capped.
+# ---------------------------------------------------------------------------
+
+PROXY_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+PROXY_MAX_REDIRECTS = 5
+# Hosts the proxy may POST to, forwarding the caller's Authorization header.
+PROXY_POST_HOSTS = frozenset({"studio-api.nmkr.io"})
+PROXY_POST_FORWARDED_HEADERS = frozenset({"authorization"})
+
+
 class ProxyRequest(BaseModel):
     url: str
-    method: str = "GET"
-    headers: dict = {}
+    method: Literal["GET", "POST"] = "GET"
+    headers: dict[str, str] = {}
     body: dict | None = None
+
+
+class ProxyBlockedError(Exception):
+    """The proxy request targets something it is not allowed to reach."""
+
+
+async def _validate_target(url: httpx.URL, method: str) -> str:
+    """Check the proxy target and return the validated IP address to connect to.
+
+    Refuses if *any* address the host resolves to is not public (loopback,
+    private, link-local such as cloud metadata endpoints, CGNAT, reserved, ...).
+    Python's `is_global` also covers IPv4-mapped IPv6 addresses.
+    """
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ProxyBlockedError("only http(s) URLs are allowed")
+    if method != "GET" and (url.scheme != "https" or url.host not in PROXY_POST_HOSTS):
+        raise ProxyBlockedError(f"{method} is not allowed to '{url.host}'")
+
+    port = url.port or (443 if url.scheme == "https" else 80)
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            url.host, port, type=socket.SOCK_STREAM
+        )
+    except (socket.gaierror, UnicodeError) as e:
+        raise ProxyBlockedError(f"cannot resolve host '{url.host}'") from e
+    addresses = [info[4][0] for info in infos]
+    if not addresses or not all(ipaddress.ip_address(a).is_global for a in addresses):
+        raise ProxyBlockedError(f"host '{url.host}' is not a public address")
+    return addresses[0]
+
+
+async def _proxy_fetch(
+    method: str, url: httpx.URL, headers: dict[str, str], body: dict | None
+) -> Response:
+    for _ in range(PROXY_MAX_REDIRECTS + 1):
+        ip = await _validate_target(url, method)
+
+        # Connect to the validated IP, while keeping the original host name for
+        # the Host header and for TLS (SNI + certificate verification).
+        pinned_url = url.copy_with(host=ip)
+        request_headers = {**headers, "Host": url.netloc.decode("ascii")}
+        extensions = {"sni_hostname": url.host} if url.scheme == "https" else {}
+
+        async with app.proxy_client.stream(  # type: ignore
+            method,
+            pinned_url,
+            headers=request_headers,
+            json=body,
+            extensions=extensions,
+            follow_redirects=False,
+        ) as response:
+            location = response.headers.get("location")
+            if method == "GET" and response.is_redirect and location:
+                url = url.join(location)
+                continue
+
+            chunks = []
+            size = 0
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > PROXY_MAX_RESPONSE_BYTES:
+                    raise ProxyBlockedError("response too large")
+                chunks.append(chunk)
+
+            return Response(
+                content=b"".join(chunks),
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type"),
+            )
+
+    raise ProxyBlockedError("too many redirects")
 
 
 @app.post("/proxy/json")
 async def proxy_request(request: ProxyRequest):
     """
-    Proxy an HTTP request to the specified URL and return the response.
+    Proxy an HTTP request to a public URL and return the response.
     Default "accept" and "content-type" headers for JSON are automatically added.
+    See the section comment above for the restrictions applied.
     """
     try:
-        # Default headers for JSON
-        default_headers = {
+        url = httpx.URL(request.url)
+        headers = {
             "accept": "application/json",
             "content-type": "application/json",
         }
+        if request.method != "GET":
+            headers.update(
+                (k, v)
+                for k, v in request.headers.items()
+                if k.lower() in PROXY_POST_FORWARDED_HEADERS
+            )
+        return await _proxy_fetch(request.method, url, headers, request.body)
 
-        # Make the request
-        response = await app.async_client.request(  # type: ignore
-            method=request.method,
-            url=request.url,
-            headers={**default_headers, **request.headers},
-            json=request.body,
-        )
-
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            media_type=response.headers.get("content-type"),
-        )
-
+    except ProxyBlockedError as e:
+        logger.warning(f"Proxy request refused ({request.url!r}): {e}")
+        raise HTTPException(status_code=403, detail=f"Proxy request refused: {e}")
+    except httpx.InvalidURL:
+        raise HTTPException(status_code=400, detail="Invalid URL")
+    except httpx.HTTPError as e:
+        logger.warning(f"Proxy request failed ({request.url!r}): {e!r}")
+        raise HTTPException(status_code=502, detail="Upstream request failed")
     except Exception:
         logger.exception("Unexpected error")
         raise HTTPException(status_code=500, detail="An unexpected error occurred")
