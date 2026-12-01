@@ -5,6 +5,9 @@ on:
   push:
     branches: [production]
 
+permissions:
+  contents: read
+
 jobs:
   elm:
     runs-on: ubuntu-latest

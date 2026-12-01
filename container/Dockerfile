@@ -23,6 +23,14 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
 # Copy the typst template for rationales
 COPY backend/template.typ template.typ
 
+# Pre-fetch the typst packages imported by the template, so the runtime image
+# never needs to download them (it runs as an unprivileged user on a read-only
+# filesystem). Compiling a file with just the imports downloads them.
+ENV TYPST_PACKAGE_CACHE_PATH=/backend/typst-packages
+RUN grep '^#import "@' template.typ > prefetch.typ && \
+    ./typst compile prefetch.typ prefetch.pdf && \
+    rm prefetch.typ prefetch.pdf
+
 # Enable bytecode compilation
 ENV UV_COMPILE_BYTECODE=1
 
@@ -74,8 +82,13 @@ FROM python:3.14-alpine
 # Fonts for the generated Open Graph proposal cards (Pillow needs a real TTF).
 RUN apk add --no-cache font-dejavu
 
+# Unprivileged user to run the server. All the files below stay owned by root
+# and are thus read-only for this user: even if a bug allowed writing files,
+# the app code, its dependencies and the frontend templates cannot be modified.
+RUN addgroup -S app && adduser -S -G app -H -h /nonexistent app
+
 # Copy the python server code
-COPY --from=backend-builder --chown=backend:backend /backend/.venv /backend/.venv
+COPY --from=backend-builder /backend/.venv /backend/.venv
 COPY --from=backend-builder /backend/server.py /backend/server.py
 COPY --from=backend-builder /backend/og_card.py /backend/og_card.py
 
@@ -85,12 +98,18 @@ COPY --from=backend-builder /backend/assets /backend/assets
 # Copy the typst compiler and template
 COPY --from=backend-builder /backend/typst /backend/.venv/bin/typst
 COPY --from=backend-builder /backend/template.typ /backend/template.typ
+COPY --from=backend-builder /backend/typst-packages /backend/typst-packages
+ENV TYPST_PACKAGE_CACHE_PATH=/backend/typst-packages
 
 # Copy the compiled frontend code
 COPY --from=frontend-builder /frontend/static /frontend/static
 
 # Run the FastAPI server
-# Uses `--host 0.0.0.0` to allow access from outside the container
+# Uses `--host 0.0.0.0` to allow access from outside the container.
+# `--limit-concurrency` makes uvicorn answer 503 instead of piling up requests
+# (and memory) when overloaded. Python must not try to write bytecode caches.
 WORKDIR /backend
 ENV PATH="$PATH:/backend/.venv/bin"
-CMD ["fastapi", "run", "--host", "0.0.0.0", "server.py"]
+ENV PYTHONDONTWRITEBYTECODE=1
+USER app
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000", "--limit-concurrency", "100"]
